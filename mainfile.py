@@ -14,6 +14,7 @@ from matplotlib.lines import Line2D
 from matplotlib.widgets import Button
 import heapq
 import environment as env
+import collision
 
 # ══════════════════════════════════════════════════════════════
 # 1. OCCUPANCY GRID  (40 rows × 60 cols)
@@ -344,6 +345,12 @@ def update(_frame):
     frame_counter += 1
     fc = frame_counter
 
+    # Phase-1/2 collision-avoidance state (reset every frame)
+    _intents      = {}    # agent_id -> intended cell; "L"=leader, int=follower idx
+    _sub_moved    = set() # sub-leader indices that tentatively advanced sub_idx
+    _foll_popped  = {}    # follower idx -> cell popped from queue (restore if rejected)
+    _coll_blocked = set() # agents whose move was rejected by resolver (suppresses lerp)
+
     # ── Advance hazards ──────────────────────────────────────
     obstacle_mgr.step(fc)
     haz_pts = obstacle_mgr.get_haz_pts()
@@ -383,10 +390,9 @@ def update(_frame):
                     # detour[0] == current leader_pos, so skip it
                     splice_nodes = detour[1:]
                     PATH[main_idx+1 : r_idx+1] = splice_nodes
-                    # Advance one step into the spliced path
+                    # Advance one step into the spliced path (tentative — Phase 2 commits)
                     main_idx  += 1
-                    leader_pos = PATH[main_idx]
-                    drop_breadcrumb(f_queues[0], leader_pos)
+                    _intents["L"] = PATH[main_idx]
                     main_brake_count  = 0
                     main_leapfrog_lock = False
                     leader_braking    = False
@@ -395,8 +401,7 @@ def update(_frame):
                 main_brake_count  = 0
                 main_leapfrog_lock = False
                 main_idx  += 1
-                leader_pos = PATH[main_idx]
-                drop_breadcrumb(f_queues[0], leader_pos)    # Pillar 4
+                _intents["L"] = PATH[main_idx]              # committed in Phase 2
 
     # ══════════════════════════════════════════════════════════
     # B. OPPORTUNISTIC ELECTION  — Pillar 2 organic gate
@@ -483,15 +488,16 @@ def update(_frame):
                     if is_blocked_by_hazard(nxt, BRAKE_LEAD, haz_pts):
                         braking_followers += 1
                         sub_brake_counts[i] += 1
+                        # Beacon immediately when hazard-braking (position unchanged)
+                        if i < N_FOLLOWERS - 1:
+                            drop_breadcrumb(f_queues[i+1], f_pos[i])
                     else:
                         sub_brake_counts[i]  = 0
                         sub_leapfrog_locks[i] = False
-                        sub_idx[i] += 1
-                        f_pos[i]    = nxt
-                    # Always beacon current position — keeps downstream queue alive
-                    # even when this sub-leader is blocked or hasn't moved yet.
-                    if i < N_FOLLOWERS - 1:
-                        drop_breadcrumb(f_queues[i+1], f_pos[i])   # Pillar 4
+                        sub_idx[i] += 1      # tentative — reverted in Phase 2 if blocked
+                        _intents[i] = nxt
+                        _sub_moved.add(i)
+                        # beacon deferred to Phase 2 (uses committed position)
                 else:
                     # sub_path exhausted — demote back to follower so drones behind
                     # are not starved of breadcrumbs indefinitely.
@@ -599,10 +605,8 @@ def update(_frame):
                     # Pillar 1: safe_pop_queue checks for memory severing
                     new_pos = safe_pop_queue(i, f_queues[i], haz_pts)
                     if new_pos is not None:
-                        f_pos[i] = new_pos
-                        f_brake_counts[i] = 0
-                        if i < N_FOLLOWERS - 1:
-                            drop_breadcrumb(f_queues[i+1], f_pos[i])   # Pillar 4
+                        _intents[i]     = new_pos   # tentative — committed in Phase 2
+                        _foll_popped[i] = new_pos   # saved so we can restore if rejected
             else:
                 # Queue is thin / empty — follower is holding gap intentionally.
                 if len(f_queues[i]) == 0 and not ahead_blocked:
@@ -618,6 +622,42 @@ def update(_frame):
                         f_brake_counts[i] = 0
                 elif not is_blocked_by_hazard(front_pos, BRAKE_FOLLOW, haz_pts):
                     f_brake_counts[i] = 0   # queue thin but ahead clear — reset
+
+    # ══════════════════════════════════════════════════════════
+    # D-PRE. PHASE 2 — resolve UAV-UAV conflicts, commit moves
+    # ══════════════════════════════════════════════════════════
+    if _intents:
+        _cur = {"L": leader_pos, **{i: f_pos[i] for i in range(N_FOLLOWERS)}}
+        _sl  = {i for i in range(N_FOLLOWERS) if is_subleader[i]}
+        _res = collision.resolve_moves(_intents, _cur, _sl)
+
+        # Leader
+        if "L" in _res:
+            if _res["L"] == _intents["L"]:
+                leader_pos = _res["L"]
+                drop_breadcrumb(f_queues[0], leader_pos)
+            else:
+                main_idx -= 1            # undo tentative advance
+                _coll_blocked.add("L")
+
+        # Followers / sub-leaders
+        for _i in range(N_FOLLOWERS):
+            if _i not in _intents:
+                continue
+            if _res[_i] == _intents[_i]:
+                f_pos[_i] = _res[_i]
+                if _i in _foll_popped:
+                    f_brake_counts[_i] = 0
+                if _i < N_FOLLOWERS - 1:
+                    drop_breadcrumb(f_queues[_i + 1], f_pos[_i])
+            else:
+                if _i in _sub_moved:
+                    sub_idx[_i] -= 1              # undo tentative advance
+                if _i in _foll_popped:
+                    f_queues[_i].insert(0, _foll_popped[_i])   # restore popped item
+                if is_subleader[_i] and _i < N_FOLLOWERS - 1:
+                    drop_breadcrumb(f_queues[_i + 1], f_pos[_i])  # beacon old pos
+                _coll_blocked.add(_i)
 
     # ══════════════════════════════════════════════════════════
     # D. RENDERING  (Lerp interpolation — untouched)
@@ -640,7 +680,7 @@ def update(_frame):
     t = (fc % LEAD_SKIP) / LEAD_SKIP
 
     # Main leader lerp
-    if not leader_braking and main_idx < len(PATH) - 1:
+    if not leader_braking and "L" not in _coll_blocked and main_idx < len(PATH) - 1:
         p2 = PATH[main_idx+1]
         if np.hypot(p2[0]-leader_pos[0], p2[1]-leader_pos[1]) <= 2.0:
             vr = leader_pos[0] + (p2[0]-leader_pos[0]) * t
@@ -665,7 +705,7 @@ def update(_frame):
         vr, vc = float(p1[0]), float(p1[1])
 
         if is_subleader[i]:
-            if sub_idx[i] < len(sub_paths[i]) - 1:
+            if sub_idx[i] < len(sub_paths[i]) - 1 and i not in _coll_blocked:
                 p2 = sub_paths[i][sub_idx[i]+1]
                 if (not is_blocked_by_hazard(p2, BRAKE_LEAD, haz_pts) and
                         np.hypot(p2[0]-p1[0], p2[1]-p1[1]) <= 2.0):
@@ -675,7 +715,7 @@ def update(_frame):
             front = leader_pos if i == 0 else f_pos[i-1]
             dg    = np.hypot(front[0]-GOAL[0], front[1]-GOAL[1])
             gap   = 0 if dg <= 4.0 else FOLLOWER_GAP
-            if len(f_queues[i]) > gap:
+            if len(f_queues[i]) > gap and i not in _coll_blocked:
                 p2 = f_queues[i][0]
                 if (not is_blocked_by_hazard(p2, BRAKE_FOLLOW, haz_pts) and
                         np.hypot(p2[0]-p1[0], p2[1]-p1[1]) <= 2.0):
