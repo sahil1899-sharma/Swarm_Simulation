@@ -13,6 +13,7 @@ import matplotlib.cm as cm
 from matplotlib.lines import Line2D
 from matplotlib.widgets import Button
 import heapq
+import environment as env
 
 # ══════════════════════════════════════════════════════════════
 # 1. OCCUPANCY GRID  (40 rows × 60 cols)
@@ -158,59 +159,7 @@ def get_clean_detour_tiered(start_pos, haz_pts, current_global_idx, margin=8):
 # ══════════════════════════════════════════════════════════════
 # 4. DYNAMIC HAZARDS
 # ══════════════════════════════════════════════════════════════
-class VerticalHazard:
-    def __init__(self, col, rmin, rmax, r0, direction, spacing=1, n_dots=6):
-        self.col, self.rmin, self.rmax = col, rmin, rmax
-        self.top, self.dir, self.sp, self.n  = r0, direction, spacing, n_dots
-
-    def points(self):
-        return [(self.top + i*self.sp, self.col)
-                for i in range(self.n) if 0 <= self.top + i*self.sp < ROWS]
-
-    def step(self):
-        self.top += self.dir
-        bot = self.top + (self.n-1)*self.sp
-        if self.top <= self.rmin: self.top = self.rmin;  self.dir =  1
-        if bot  >= self.rmax:     self.top = self.rmax - (self.n-1)*self.sp; self.dir = -1
-
-
-class HorizontalHazard:
-    def __init__(self, row, cmin, cmax, c0, direction, spacing=1, n_dots=6):
-        self.row, self.cmin, self.cmax = row, cmin, cmax
-        self.left, self.dir, self.sp, self.n = c0, direction, spacing, n_dots
-
-    def points(self):
-        return [(self.row, self.left + i*self.sp)
-                for i in range(self.n) if 0 <= self.left + i*self.sp < COLS]
-
-    def step(self):
-        self.left += self.dir
-        right = self.left + (self.n-1)*self.sp
-        if self.left <= self.cmin: self.left = self.cmin;  self.dir =  1
-        if right  >= self.cmax:    self.left = self.cmax - (self.n-1)*self.sp; self.dir = -1
-
-
-def generate_slicing_gates(path, num_hazards=6):
-    hzs = []
-    si, ei  = int(len(path)*0.15), int(len(path)*0.90)
-    indices = np.linspace(si, ei, num_hazards, dtype=int)
-    for idx in indices:
-        r, c = path[idx]
-        ip, in_ = max(0,idx-3), min(len(path)-1,idx+3)
-        dr = path[in_][0] - path[ip][0]
-        dc = path[in_][1] - path[ip][1]
-        sweep, n = 11, 6
-        if abs(dc) >= abs(dr):
-            rm = max(0, r-sweep)
-            hzs.append(VerticalHazard(col=c, rmin=rm, rmax=min(ROWS-1,r+sweep),
-                                      r0=rm, direction=1, n_dots=n))
-        else:
-            cm_ = max(0, c-sweep)
-            hzs.append(HorizontalHazard(row=r, cmin=cm_, cmax=min(COLS-1,c+sweep),
-                                        c0=cm_, direction=1, n_dots=n))
-    return hzs
-
-hazards = generate_slicing_gates(PATH, num_hazards=6)
+obstacle_mgr = env.ObstacleManager(grid, PATH)
 
 # ══════════════════════════════════════════════════════════════
 # 5. SWARM PARAMETERS
@@ -218,7 +167,6 @@ hazards = generate_slicing_gates(PATH, num_hazards=6)
 N_FOLLOWERS      = cfg.N_UAVS
 FOLLOWER_GAP     = cfg.FOLLOWER_GAP
 LEAD_SKIP        = 4
-HAZARD_SKIP      = 10
 
 # Pillar 3 – tight braking thresholds (next_pos ONLY check)
 BRAKE_LEAD       = cfg.BRAKE_DIST
@@ -348,10 +296,7 @@ foll_mks = [ax.plot([], [], marker="o", markerfacecolor="cyan", markersize=10,
                      linestyle="None", zorder=5)[0]
             for _ in range(N_FOLLOWERS)]
 
-haz_scs = []
-for hz in hazards:
-    mk2, col = ("s", "red") if isinstance(hz, VerticalHazard) else ("D", "deeppink")
-    haz_scs.append(ax.scatter([], [], s=80, c=col, marker=mk2, zorder=4, linewidths=0))
+haz_sc = ax.scatter([], [], s=80, c="red", marker="s", zorder=4, linewidths=0)
 
 status_txt = ax.text(0.01, 0.97, "", transform=ax.transAxes,
                       fontsize=10, color="red", verticalalignment="top",
@@ -386,7 +331,7 @@ btn_pause.on_clicked(toggle_pause)
 # 9. ANIMATION CALLBACK
 # ══════════════════════════════════════════════════════════════
 _RETURN_ARTISTS = lambda: (
-    [trail_ln, lead_mk, status_txt, subleader_txt] + foll_mks + haz_scs + detour_lines
+    [trail_ln, lead_mk, status_txt, subleader_txt] + foll_mks + [haz_sc] + detour_lines
 )
 
 def update(_frame):
@@ -400,13 +345,8 @@ def update(_frame):
     fc = frame_counter
 
     # ── Advance hazards ──────────────────────────────────────
-    if fc % HAZARD_SKIP == 0:
-        for hz in hazards:
-            hz.step()
-
-    haz_pts = []
-    for hz in hazards:
-        haz_pts.extend(hz.points())
+    obstacle_mgr.step(fc)
+    haz_pts = obstacle_mgr.get_haz_pts()
 
     braking_followers = 0
     leader_braking    = False
@@ -750,10 +690,10 @@ def update(_frame):
             mk.set_marker('o');  mk.set_markerfacecolor('cyan')
             mk.set_markeredgecolor('royalblue');  mk.set_markersize(10)
 
-    for sc, hz in zip(haz_scs, hazards):
-        pts = hz.points()
-        if pts:
-            sc.set_offsets(np.c_[[p[1] for p in pts], [p[0] for p in pts]])
+    if haz_pts:
+        haz_sc.set_offsets(np.c_[[p[1] for p in haz_pts], [p[0] for p in haz_pts]])
+    else:
+        haz_sc.set_offsets(np.empty((0, 2)))
 
     drones_at_goal = sum(1 for pos in f_pos if pos == GOAL)
     if main_idx >= len(PATH)-1 and drones_at_goal == N_FOLLOWERS:
