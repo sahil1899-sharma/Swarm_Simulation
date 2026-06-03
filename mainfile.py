@@ -4,8 +4,9 @@ UAV Swarm Navigation Simulation
 
 import sys
 import numpy as np
+import configuration as cfg
 import matplotlib
-matplotlib.use("TkAgg")
+matplotlib.use(cfg.MATPLOTLIB_BACKEND)
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 import matplotlib.cm as cm
@@ -16,48 +17,10 @@ import heapq
 # ══════════════════════════════════════════════════════════════
 # 1. OCCUPANCY GRID  (40 rows × 60 cols)
 # ══════════════════════════════════════════════════════════════
-ROWS, COLS = 40, 60
-grid = np.zeros((ROWS, COLS), dtype=np.uint8)
-
-grid[2:6,   2:5]   = 1;  grid[3:8,   7:10]  = 1
-grid[1:4,  12:15]  = 1;  grid[5:9,  14:17]  = 1
-grid[6:10,  3:6]   = 1;  grid[9:13,  8:12]  = 1
-grid[2:5,  18:21]  = 1;  grid[7:11, 18:22]  = 1
-grid[10:14, 2:5]   = 1;  grid[11:15,13:17]  = 1
-grid[14:18, 5:9]   = 1;  grid[16:20,12:15]  = 1
-grid[18:23, 3:7]   = 1;  grid[20:24, 9:13]  = 1
-grid[22:27, 1:4]   = 1;  grid[24:28, 6:10]  = 1
-grid[26:30,13:17]  = 1;  grid[28:32, 3:7]   = 1
-grid[2:6,  22:26]  = 1;  grid[5:10, 25:29]  = 1
-grid[8:12, 22:25]  = 1;  grid[12:16,24:28]  = 1
-grid[15:19,27:31]  = 1;  grid[18:23,22:26]  = 1
-grid[21:25,28:33]  = 1;  grid[25:29,24:28]  = 1
-grid[28:33,21:25]  = 1;  grid[32:36,25:29]  = 1
-grid[35:39,22:26]  = 1
-grid[2:6,  32:36]  = 1;  grid[4:9,  38:42]  = 1
-grid[7:11, 33:37]  = 1;  grid[10:14,36:40]  = 1
-grid[12:17,42:46]  = 1;  grid[15:19,33:37]  = 1
-grid[18:23,38:43]  = 1;  grid[21:26,43:47]  = 1
-grid[24:28,34:38]  = 1;  grid[27:31,40:45]  = 1
-grid[30:34,35:39]  = 1
-grid[2:5,  47:51]  = 1;  grid[5:9,  52:56]  = 1
-grid[8:13, 48:52]  = 1;  grid[12:16,54:58]  = 1
-grid[15:20,47:51]  = 1;  grid[19:23,53:57]  = 1
-grid[22:27,48:52]  = 1;  grid[26:30,54:58]  = 1
-grid[29:33,47:51]  = 1;  grid[32:36,52:56]  = 1
-grid[30:34,  6:10] = 1;  grid[33:37,11:15]  = 1
-grid[35:39,  3:7]  = 1;  grid[36:40, 8:12]  = 1
-grid[33:37, 16:20] = 1;  grid[36:39,21:25]  = 1
-grid[34:38, 28:33] = 1;  grid[37:40,33:37]  = 1
-grid[35:39, 38:42] = 1;  grid[33:37,43:47]  = 1
-grid[36:40, 48:52] = 1;  grid[34:38,53:57]  = 1
-grid[0:2,  30:35]  = 1;  grid[0:3,  42:47]  = 1
-grid[38:40,14:19]  = 1;  grid[38:40,40:45]  = 1
-
-START = (1, 1)
-GOAL  = (38, 58)
-grid[START] = 0
-grid[GOAL]  = 0
+ROWS, COLS = cfg.ROWS, cfg.COLS
+START = cfg.START
+GOAL  = cfg.GOAL
+grid = cfg.build_grid()
 
 # ══════════════════════════════════════════════════════════════
 # 2. A* PATHFINDING  (turn penalty +0.3 for smooth routes)
@@ -84,7 +47,7 @@ def astar(g, start, goal):
                 node = parent[node]
             return path[::-1]
         r, c = cur
-        for dr, dc in ((-1,0),(1,0),(0,-1),(0,1)):
+        for dr, dc in cfg.MOVE_DIRS:
             new_r, new_c = r+dr, c+dc
             nxt = (new_r, new_c)
             if 0 <= new_r < ROWS and 0 <= new_c < COLS and g[new_r, new_c] == 0:
@@ -143,7 +106,7 @@ def local_astar_geofenced(g, start, goal, hazard_pts, margin=8, inflation=1):
                 node = parent[node]
             return path[::-1]
         r, c = cur
-        for dr, dc in ((-1,0),(1,0),(0,-1),(0,1)):
+        for dr, dc in cfg.MOVE_DIRS:
             new_r, new_c = r+dr, c+dc
             nxt = (new_r, new_c)
             if not (r_lo <= new_r <= r_hi and c_lo <= new_c <= c_hi):
@@ -252,20 +215,20 @@ hazards = generate_slicing_gates(PATH, num_hazards=6)
 # ══════════════════════════════════════════════════════════════
 # 5. SWARM PARAMETERS
 # ══════════════════════════════════════════════════════════════
-N_FOLLOWERS      = 30
-FOLLOWER_GAP     = 2
+N_FOLLOWERS      = cfg.N_UAVS
+FOLLOWER_GAP     = cfg.FOLLOWER_GAP
 LEAD_SKIP        = 4
 HAZARD_SKIP      = 10
 
 # Pillar 3 – tight braking thresholds (next_pos ONLY check)
-BRAKE_LEAD       = 1.1
-BRAKE_FOLLOW     = 1.1
+BRAKE_LEAD       = cfg.BRAKE_DIST
+BRAKE_FOLLOW     = cfg.BRAKE_DIST
 
 # Pillar 6 – dual-proximity demotion radius
-PHYSICAL_DEMOTE  = 2.5
+PHYSICAL_DEMOTE  = cfg.PHYSICAL_DEMOTE
 
 # Pillar 2 – promotion gates
-ORPHAN_STALL     = 8    # frames blocked while ahead drone is free → promote
+ORPHAN_STALL     = cfg.STALL_TO_PROMOTE
 QUEUE_STALL_LEN  = 15   # breadcrumb queue overflow → self-promote
 
 # ══════════════════════════════════════════════════════════════
@@ -350,7 +313,7 @@ def safe_pop_queue(i, q, haz_pts):
 fig, ax = plt.subplots(figsize=(15, 9))
 fig.patch.set_facecolor("white")
 ax.set_facecolor("white")
-ax.set_title("UAV Swarm — Simulation updated",
+ax.set_title(f"UAV Swarm — {cfg.ALGORITHM}",
              fontsize=14, fontweight="bold")
 
 plt.subplots_adjust(bottom=0.10)
@@ -802,7 +765,7 @@ def update(_frame):
 
 
 ani = animation.FuncAnimation(
-    fig, update, frames=20000, interval=60, blit=True, repeat=False)
+    fig, update, frames=20000, interval=cfg.ANIM_INTERVAL_MS, blit=True, repeat=False)
 
 print("Simulation window opened. Close it to exit.")
 plt.show(block=True)

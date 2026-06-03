@@ -66,7 +66,7 @@ STATIC_OBSTACLES = [
 # ══════════════════════════════════════════════════════════════
 # ITEM 10 — NUMBER OF UAVs
 # ══════════════════════════════════════════════════════════════
-N_UAVS = 30                      # total followers behind the main leader
+N_UAVS = 20                      # total followers behind the main leader
 
 
 # ══════════════════════════════════════════════════════════════
