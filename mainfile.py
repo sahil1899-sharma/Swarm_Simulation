@@ -189,6 +189,9 @@ main_idx          = 0
 leader_pos        = PATH[main_idx]
 main_brake_count  = 0
 main_leapfrog_lock = False
+# Monotonic-progress guard: set of cells the leader has committed to.
+# The leader may only move to a cell NOT in this set (forward-only invariant).
+_leader_cells     = {PATH[0]}
 
 frame_counter           = 0
 max_subleaders_recorded = 0
@@ -386,16 +389,24 @@ def update(_frame):
                     leader_pos, haz_pts, main_idx, margin=8)
 
                 if detour and r_idx is not None:
-                    # Splice: replace PATH[main_idx+1 : r_idx+1] with detour
-                    # detour[0] == current leader_pos, so skip it
-                    splice_nodes = detour[1:]
-                    PATH[main_idx+1 : r_idx+1] = splice_nodes
-                    # Advance one step into the spliced path (tentative — Phase 2 commits)
-                    main_idx  += 1
-                    _intents["L"] = PATH[main_idx]
-                    main_brake_count  = 0
-                    main_leapfrog_lock = False
-                    leader_braking    = False
+                    # Forward-only invariant: only splice if the first detour step
+                    # is a cell the leader has not already committed to.  A detour
+                    # whose first step is backward (e.g. local A* retreating to go
+                    # around an obstacle) would move leader_pos into the follower
+                    # column; reject it and keep braking instead.
+                    first_step = detour[1]
+                    if first_step not in _leader_cells:
+                        # Splice: replace PATH[main_idx+1 : r_idx+1] with detour
+                        # detour[0] == current leader_pos, so skip it
+                        splice_nodes = detour[1:]
+                        PATH[main_idx+1 : r_idx+1] = splice_nodes
+                        # Advance one step into the spliced path (tentative — Phase 2 commits)
+                        main_idx  += 1
+                        _intents["L"] = PATH[main_idx]
+                        main_brake_count  = 0
+                        main_leapfrog_lock = False
+                        leader_braking    = False
+                    # else: detour first step is backward — wait (braking stays True)
                 # else: wait (braking stays True)
             else:
                 main_brake_count  = 0
@@ -635,6 +646,7 @@ def update(_frame):
         if "L" in _res:
             if _res["L"] == _intents["L"]:
                 leader_pos = _res["L"]
+                _leader_cells.add(leader_pos)   # record committed cell for forward-only guard
                 drop_breadcrumb(f_queues[0], leader_pos)
             else:
                 main_idx -= 1            # undo tentative advance
