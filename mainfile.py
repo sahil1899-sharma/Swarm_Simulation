@@ -215,9 +215,14 @@ is_subleader     = [False] * N_FOLLOWERS
 sub_paths        = [[] for _ in range(N_FOLLOWERS)]
 sub_idx          = [0 for _ in range(N_FOLLOWERS)]
 active_detours   = {}          # i → (detour_pts_list, goal_node)
-sub_brake_counts = [0] * N_FOLLOWERS
-f_brake_counts   = [0] * N_FOLLOWERS   # Pillar 2 traffic-jam stall tracker
+sub_brake_counts   = [0] * N_FOLLOWERS
+f_brake_counts     = [0] * N_FOLLOWERS   # Pillar 2 traffic-jam stall tracker
 sub_leapfrog_locks = [False] * N_FOLLOWERS
+# How many times each sub-leader has re-computed an escape path without
+# successfully moving forward.  Forced demotion fires when this exceeds
+# SUB_ESCAPE_LIMIT, preventing indefinite oscillation.
+sub_escape_counts  = [0] * N_FOLLOWERS
+SUB_ESCAPE_LIMIT   = 3
 
 
 # ══════════════════════════════════════════════════════════════
@@ -443,6 +448,8 @@ def update(_frame):
                 is_subleader[f_idx]    = True
                 sub_paths[f_idx]       = detour + PATH[r_idx+1:]
                 sub_idx[f_idx]         = 0
+                sub_brake_counts[f_idx] = 0
+                sub_escape_counts[f_idx] = 0
                 f_queues[f_idx].clear()
                 active_detours[f_idx]  = (detour, PATH[r_idx])
                 # Force-clear all downstream queues (Pillar 2 / no cascade)
@@ -469,6 +476,7 @@ def update(_frame):
                 is_subleader[i]      = False
                 sub_brake_counts[i]  = 0
                 sub_leapfrog_locks[i] = False
+                sub_escape_counts[i] = 0
                 f_brake_counts[i]    = 0
                 sub_paths[i]         = []
                 main_leapfrog_lock   = False   # allow re-election after this sub-leader demotes
@@ -486,19 +494,40 @@ def update(_frame):
                 # because is_subleader[i] is now False — handled next tick)
                 continue
 
-            # Pillar 5: Trapped sub-leader escapes its own trap
+            # Pillar 5: Trapped sub-leader escapes its own trap.
+            # sub_escape_counts tracks re-route attempts without forward progress.
+            # When the budget runs out the sub-leader demotes instead of looping.
             if sub_brake_counts[i] > 6 and fc % LEAD_SKIP == 0:
+                sub_escape_counts[i] += 1
+                if sub_escape_counts[i] > SUB_ESCAPE_LIMIT:
+                    # Escape budget exhausted — demote to unblock the chain
+                    is_subleader[i]       = False
+                    sub_brake_counts[i]   = 0
+                    sub_leapfrog_locks[i] = False
+                    sub_escape_counts[i]  = 0
+                    f_brake_counts[i]     = 0
+                    sub_paths[i]          = []
+                    main_leapfrog_lock    = False
+                    if i in active_detours:
+                        del active_detours[i]
+                    bridge = astar(grid, f_pos[i], front_pos)
+                    if bridge and len(bridge) > 1:
+                        f_queues[i] = list(bridge[1:])
+                    else:
+                        f_queues[i] = [f_pos[i]]
+                    continue
                 fg_idx = get_follower_global_idx(f_pos[i], main_idx)
                 esc, _, r_idx = get_clean_detour_tiered(f_pos[i], haz_pts, fg_idx, margin=8)
                 if esc and r_idx is not None:
-                    sub_paths[i]        = esc + PATH[r_idx+1:]
-                    sub_idx[i]          = 0
-                    active_detours[i]   = (esc, PATH[r_idx])
-                    sub_brake_counts[i] = 0
+                    sub_paths[i]          = esc + PATH[r_idx+1:]
+                    sub_idx[i]            = 0
+                    active_detours[i]     = (esc, PATH[r_idx])
+                    sub_brake_counts[i]   = 0
                     sub_leapfrog_locks[i] = False
-                    # Downstream queue wipe on re-route
-                    for j in range(i+1, N_FOLLOWERS):
-                        f_queues[j].clear()
+                    # Do NOT clear downstream queues on escape recompute —
+                    # followers already have valid breadcrumbs from the sub-leader's
+                    # prior moves; clearing them causes mass starvation and cascade
+                    # elections every time the sub-leader tries a new path.
 
             # Move along sub_path
             if fc % LEAD_SKIP == 0:
@@ -513,6 +542,7 @@ def update(_frame):
                     else:
                         sub_brake_counts[i]  = 0
                         sub_leapfrog_locks[i] = False
+                        sub_escape_counts[i]  = 0   # forward progress — reset escape budget
                         sub_idx[i] += 1      # tentative — reverted in Phase 2 if blocked
                         _intents[i] = nxt
                         _sub_moved.add(i)
@@ -523,6 +553,7 @@ def update(_frame):
                     is_subleader[i]       = False
                     sub_brake_counts[i]   = 0
                     sub_leapfrog_locks[i] = False
+                    sub_escape_counts[i]  = 0
                     f_brake_counts[i]     = 0
                     sub_paths[i]          = []
                     main_leapfrog_lock    = False
@@ -534,8 +565,11 @@ def update(_frame):
                     else:
                         f_queues[i] = [f_pos[i]]
 
-            # Sub-leader cascade election (mirrors main-leader logic)
-            if sub_brake_counts[i] > 2 and not sub_leapfrog_locks[i] and fc % LEAD_SKIP == 0:
+            # Sub-leader cascade election — threshold raised above the escape
+            # threshold (> 6) so the sub-leader always attempts its own escape
+            # before spawning a cascade.  This prevents the burst of clustered
+            # sub-leaders seen when the cascade fired at the old > 2 threshold.
+            if sub_brake_counts[i] > 8 and not sub_leapfrog_locks[i] and fc % LEAD_SKIP == 0:
                 chain = get_chain(i)
                 for f_idx in chain[::-3]:
                     fg_idx = get_follower_global_idx(f_pos[f_idx], main_idx)
@@ -545,6 +579,8 @@ def update(_frame):
                         is_subleader[f_idx]    = True
                         sub_paths[f_idx]       = det + PATH[r_idx+1:]
                         sub_idx[f_idx]         = 0
+                        sub_brake_counts[f_idx] = 0
+                        sub_escape_counts[f_idx] = 0
                         f_queues[f_idx].clear()
                         active_detours[f_idx]  = (det, PATH[r_idx])
                         for j in range(f_idx+1, N_FOLLOWERS):
@@ -570,8 +606,9 @@ def update(_frame):
                     sub_paths[i] = bridge_a + PATH[fg_idx + 1:]
                 else:
                     sub_paths[i] = [f_pos[i]] + PATH[fg_idx:]
-                sub_idx[i]          = 0
-                sub_brake_counts[i] = 0
+                sub_idx[i]           = 0
+                sub_brake_counts[i]  = 0
+                sub_escape_counts[i] = 0
                 for j in range(i+1, N_FOLLOWERS):
                     f_queues[j].clear()
                 continue
@@ -603,15 +640,16 @@ def update(_frame):
                         det, _, r_idx = get_clean_detour_tiered(
                             f_pos[i], haz_pts, fg_idx, margin=8)
                         if det and r_idx is not None:
-                            is_subleader[i]     = True
-                            sub_paths[i]        = det + PATH[r_idx+1:]
-                            sub_idx[i]          = 0
+                            is_subleader[i]      = True
+                            sub_paths[i]         = det + PATH[r_idx+1:]
+                            sub_idx[i]           = 0
+                            sub_brake_counts[i]  = 0
+                            sub_escape_counts[i] = 0
                             f_queues[i].clear()
-                            active_detours[i]   = (det, PATH[r_idx])
+                            active_detours[i]    = (det, PATH[r_idx])
                             for j in range(i+1, N_FOLLOWERS):
                                 f_queues[j].clear()
-                            f_brake_counts[i]   = 0
-                            sub_brake_counts[i] = 0
+                            f_brake_counts[i]    = 0
                         else:
                             # No detour found — fall back to a direct A* bridge
                             # to the predecessor so the drone is never permanently
