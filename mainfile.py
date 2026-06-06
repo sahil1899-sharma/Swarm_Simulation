@@ -74,11 +74,17 @@ print(f"{len(PATH)} steps.")
 # 3. LOCAL GEOFENCED A*  (Pillar 3 – Tiered A*)
 #    inflation=1 → comfortable;  inflation=0 → tight squeeze fallback
 # ══════════════════════════════════════════════════════════════
-def local_astar_geofenced(g, start, goal, hazard_pts, margin=8, inflation=1):
+def local_astar_geofenced(g, start, goal, hazard_pts, margin=8, inflation=1,
+                          blocked_first_steps=None):
     """
     Pillar 3: inflation controls hazard bubble size.
     inflation=0  → only exact hazard cells blocked (tight squeeze).
     inflation=1  → 4-neighbour cross blocked (comfortable lane).
+    blocked_first_steps — optional set of cells that may NOT be the immediate
+        next step from `start`.  Used to enforce forward-only progress for the
+        main leader: the A* finds a path that starts with a new cell rather than
+        falling back to a previously visited one, so the leader keeps moving
+        instead of waiting and starving the follower chain.
     """
     blocked = set()
     for hr, hc in hazard_pts:
@@ -113,6 +119,10 @@ def local_astar_geofenced(g, start, goal, hazard_pts, margin=8, inflation=1):
             nxt = (new_r, new_c)
             if not (r_lo <= new_r <= r_hi and c_lo <= new_c <= c_hi):
                 continue
+            # Enforce forward-only first step when requested: prune any
+            # neighbour of start that is in the visited-cell set.
+            if blocked_first_steps is not None and cur == start and nxt in blocked_first_steps:
+                continue
             if 0 <= new_r < ROWS and 0 <= new_c < COLS and g[new_r, new_c] == 0 and nxt not in blocked:
                 tp       = 0.0 if (ldr == 0 and ldc == 0) else (0.3 if (dr != ldr or dc != ldc) else 0.0)
                 new_cost = cost + 1 + tp
@@ -137,12 +147,14 @@ def get_follower_global_idx(pos, current_main_idx):
     return int(np.argmin(dists))
 
 
-def get_clean_detour_tiered(start_pos, haz_pts, current_global_idx, margin=8):
+def get_clean_detour_tiered(start_pos, haz_pts, current_global_idx, margin=8,
+                            blocked_first_steps=None):
     """
     Pillar 3 – Tiered detour search:
       Pass 1: comfortable (inflation=1)
       Pass 2: tight squeeze (inflation=0)
     Scans forward on PATH to find a hazard-free re-entry node.
+    blocked_first_steps is forwarded to local_astar_geofenced unchanged.
     """
     end  = min(len(PATH), current_global_idx + 40)
     for inflation in (1, 0):
@@ -151,7 +163,8 @@ def get_clean_detour_tiered(start_pos, haz_pts, current_global_idx, margin=8):
             if any(np.hypot(node[0]-h[0], node[1]-h[1]) <= 1.5 for h in haz_pts):
                 continue
             detour = local_astar_geofenced(grid, start_pos, node, haz_pts,
-                                           margin=margin, inflation=inflation)
+                                           margin=margin, inflation=inflation,
+                                           blocked_first_steps=blocked_first_steps)
             if detour:
                 return detour, node, step
     return None, None, None
@@ -384,30 +397,25 @@ def update(_frame):
                 leader_braking = True
                 main_brake_count += 1
 
-                # Zero-latency splice — try tiered detour
+                # Zero-latency splice — try tiered detour.
+                # Pass _leader_cells so the A* prunes backward first steps
+                # at search time, returning a naturally forward-starting path.
                 detour, _, r_idx = get_clean_detour_tiered(
-                    leader_pos, haz_pts, main_idx, margin=8)
+                    leader_pos, haz_pts, main_idx, margin=8,
+                    blocked_first_steps=_leader_cells)
 
-                if detour and r_idx is not None:
-                    # Forward-only invariant: only splice if the first detour step
-                    # is a cell the leader has not already committed to.  A detour
-                    # whose first step is backward (e.g. local A* retreating to go
-                    # around an obstacle) would move leader_pos into the follower
-                    # column; reject it and keep braking instead.
-                    first_step = detour[1]
-                    if first_step not in _leader_cells:
-                        # Splice: replace PATH[main_idx+1 : r_idx+1] with detour
-                        # detour[0] == current leader_pos, so skip it
-                        splice_nodes = detour[1:]
-                        PATH[main_idx+1 : r_idx+1] = splice_nodes
-                        # Advance one step into the spliced path (tentative — Phase 2 commits)
-                        main_idx  += 1
-                        _intents["L"] = PATH[main_idx]
-                        main_brake_count  = 0
-                        main_leapfrog_lock = False
-                        leader_braking    = False
-                    # else: detour first step is backward — wait (braking stays True)
-                # else: wait (braking stays True)
+                if detour and r_idx is not None and detour[1] not in _leader_cells:
+                    # Splice: replace PATH[main_idx+1 : r_idx+1] with detour
+                    # detour[0] == current leader_pos, so skip it
+                    splice_nodes = detour[1:]
+                    PATH[main_idx+1 : r_idx+1] = splice_nodes
+                    # Advance one step into the spliced path (tentative — Phase 2 commits)
+                    main_idx  += 1
+                    _intents["L"] = PATH[main_idx]
+                    main_brake_count  = 0
+                    main_leapfrog_lock = False
+                    leader_braking    = False
+                # else: no forward-first detour available — wait (braking stays True)
             else:
                 main_brake_count  = 0
                 main_leapfrog_lock = False
